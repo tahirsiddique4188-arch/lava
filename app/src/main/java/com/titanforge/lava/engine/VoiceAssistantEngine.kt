@@ -342,10 +342,7 @@ class VoiceAssistantEngine(
             override fun onBeginningOfSpeech() {
                 mainHandler.post {
                     if (isCallActive && !isMuted) {
-                        onPhaseChanged(
-                            LivePhase.LISTENING,
-                            if (settings.language == VoiceLanguage.BENGALI) "Hearing you (বাংলা)..." else "Hearing you..."
-                        )
+                        onRmsChanged(0.5f)
                     }
                 }
             }
@@ -353,7 +350,7 @@ class VoiceAssistantEngine(
             override fun onRmsChanged(rmsdB: Float) {
                 mainHandler.post {
                     if (isCallActive && !isMuted) {
-                        val normalized = ((rmsdB + 2f) / 10f).coerceIn(0f, 1f)
+                        val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.05f, 1.0f)
                         onRmsChanged(normalized)
                     }
                 }
@@ -364,10 +361,7 @@ class VoiceAssistantEngine(
             override fun onEndOfSpeech() {
                 mainHandler.post {
                     isListeningActive = false
-                    onRmsChanged(0.15f)
-                    if (isCallActive && !isMuted) {
-                        onPhaseChanged(LivePhase.THINKING, "Processing...")
-                    }
+                    onRmsChanged(0f)
                 }
             }
 
@@ -378,20 +372,28 @@ class VoiceAssistantEngine(
                     onRmsChanged(0f)
                     if (!isCallActive || isMuted) return@post
 
-                    when (error) {
-                        SpeechRecognizer.ERROR_NO_MATCH,
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                            scheduleRestartListening(250L)
-                        }
-                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
-                            scheduleRestartListening(500L)
-                        }
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                            onPhaseChanged(LivePhase.ERROR, "Microphone permission required")
-                        }
-                        else -> {
-                            scheduleRestartListening(600L)
-                        }
+                    val recoverableNoMatch = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                    if (recoverableNoMatch) {
+                        mainHandler.postDelayed({
+                            if (isCallActive && !isMuted) {
+                                startListeningInternal()
+                            }
+                        }, 250L)
+                    } else if (error == SpeechRecognizer.ERROR_CLIENT) {
+                        // Ignore client cancellation during restart/teardown
+                    } else {
+                        val message = mapSpeechError(error)
+                        appendEntry(
+                            speaker = SpeakerRole.SYSTEM,
+                            text = message,
+                            language = settings.language
+                        )
+                        mainHandler.postDelayed({
+                            if (isCallActive && !isMuted) {
+                                startListeningInternal()
+                            }
+                        }, 900L)
                     }
                 }
             }
@@ -405,37 +407,29 @@ class VoiceAssistantEngine(
 
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val spokenText = matches?.firstOrNull()?.trim().orEmpty()
-                    if (spokenText.isEmpty()) {
-                        scheduleRestartListening(250L)
-                        return@post
+                    if (spokenText.isNotEmpty()) {
+                        appendEntry(
+                            speaker = SpeakerRole.USER,
+                            text = spokenText,
+                            language = settings.language
+                        )
+                        respondToUtterance(spokenText)
+                    } else {
+                        startListeningInternal()
                     }
-
-                    appendEntry(
-                        speaker = SpeakerRole.USER,
-                        text = spokenText,
-                        language = settings.language,
-                        isPartial = false
-                    )
-
-                    onPhaseChanged(LivePhase.THINKING, "Thinking...")
-                    val reply = generateAssistantReply(spokenText, settings.language)
-                    appendEntry(
-                        speaker = SpeakerRole.ASSISTANT,
-                        text = reply,
-                        language = settings.language,
-                        isPartial = false
-                    )
-                    speakText(reply, thenListen = true)
                 }
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
                 mainHandler.post {
                     if (!isCallActive || isMuted) return@post
-                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val partialText = matches?.firstOrNull()?.trim().orEmpty()
-                    if (partialText.isNotEmpty()) {
-                        upsertPartialEntry(partialText, settings.language)
+                    val partial = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    if (partial.isNotEmpty()) {
+                        upsertPartialEntry(partial, settings.language)
                     }
                 }
             }
@@ -447,16 +441,14 @@ class VoiceAssistantEngine(
 
     private fun startListeningInternal() {
         if (!isCallActive || isMuted || isListeningActive) return
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            onPhaseChanged(LivePhase.ERROR, "Speech recognition unavailable")
-            return
-        }
-
         ensureSpeechRecognizer()
         val recognizer = speechRecognizer ?: return
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, settings.language.bcp47Tag)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, settings.language.bcp47Tag)
             putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
@@ -473,13 +465,11 @@ class VoiceAssistantEngine(
             recognizer.startListening(intent)
         } catch (_: Exception) {
             isListeningActive = false
-            scheduleRestartListening(500L)
         }
     }
 
     private fun stopListeningInternal() {
         isListeningActive = false
-        mainHandler.removeCallbacksAndMessages(null)
         try {
             speechRecognizer?.stopListening()
             speechRecognizer?.cancel()
@@ -487,48 +477,59 @@ class VoiceAssistantEngine(
         }
     }
 
-    private fun scheduleRestartListening(delayMs: Long) {
-        if (!isCallActive || isMuted) return
-        mainHandler.removeCallbacksAndMessages(null)
+    private fun respondToUtterance(utterance: String) {
+        onPhaseChanged(LivePhase.THINKING, "Thinking...")
         mainHandler.postDelayed({
-            if (isCallActive && !isMuted) {
-                startListeningInternal()
+            if (!isCallActive) return@postDelayed
+            val reply = generateReply(utterance, settings.language)
+            appendEntry(
+                speaker = SpeakerRole.ASSISTANT,
+                text = reply,
+                language = settings.language
+            )
+            if (!isMuted) {
+                speakText(reply, thenListen = true)
+            } else {
+                onPhaseChanged(LivePhase.MUTED, "Microphone muted")
             }
-        }, delayMs)
+        }, 350L)
     }
 
-    private fun generateAssistantReply(userText: String, language: VoiceLanguage): String {
-        val lower = userText.lowercase(Locale.getDefault())
-        return if (language == VoiceLanguage.BENGALI) {
-            when {
-                lower.contains("সময়") || lower.contains("time") -> {
+    private fun generateReply(input: String, language: VoiceLanguage): String {
+        val lower = input.lowercase(Locale.ROOT)
+        return when (language) {
+            VoiceLanguage.BENGALI -> when {
+                "নাম" in input || "কে তুমি" in input || "who are you" in lower ->
+                    "আমি লাভা, আপনার লাইভ ভয়েস অ্যাসিস্ট্যান্ট। বাংলা বা ইংরেজিতে নির্দ্বিধায় কথা বলুন।"
+                "সময়" in input || "কটা বাজে" in input || "time" in lower ->
                     "এখন সময় ${timeFormat.format(Date())}।"
-                }
-                lower.contains("নাম") || lower.contains("কে তুমি") || lower.contains("who are you") -> {
-                    "আমি লাভা, আপনার লাইভ ভয়েস অ্যাসিস্ট্যান্ট।"
-                }
-                lower.contains("হ্যালো") || lower.contains("নমস্কার") || lower.contains("hi") || lower.contains("hello") -> {
-                    "নমস্কার! আমি শুনছি, বলুন কীভাবে সাহায্য করতে পারি?"
-                }
-                else -> {
-                    "আপনি বলেছেন: \"$userText\"। আমি ঠিক বুঝতে পেরেছি, আর কী জানতে চান?"
-                }
+                "হ্যালো" in input || "নমস্কার" in input || "hi" in lower || "hello" in lower ->
+                    "নমস্কার! আমি শুনছি। আজ আপনাকে কীভাবে সাহায্য করতে পারি?"
+                else ->
+                    "আপনি বলেছেন: \"$input\"। আমি প্রস্তুত, পরবর্তী প্রশ্নটি বলুন।"
             }
-        } else {
-            when {
-                lower.contains("time") -> {
-                    "The current time is ${timeFormat.format(Date())}."
-                }
-                lower.contains("who are you") || lower.contains("your name") -> {
-                    "I am Lava, your live voice assistant."
-                }
-                lower.contains("hello") || lower.contains("hi") || lower.contains("hey") -> {
-                    "Hey there! I am listening—what would you like to talk about?"
-                }
-                else -> {
-                    "I heard you say: \"$userText\". What else would you like to explore?"
-                }
+            VoiceLanguage.ENGLISH -> when {
+                "who are you" in lower || "your name" in lower ->
+                    "I am Lava, your real-time voice assistant. Ask me anything in English or Bengali."
+                "what time" in lower || "current time" in lower || lower.trim() == "time" ->
+                    "It is currently ${timeFormat.format(Date())}."
+                "hello" in lower || "hi there" in lower || lower.trim() == "hi" ->
+                    "Hey there! I am listening. What would you like to talk about?"
+                else ->
+                    "I heard \"$input\". Go ahead with your next thought."
             }
+        }
+    }
+
+    private fun mapSpeechError(error: Int): String {
+        return when (error) {
+            SpeechRecognizer.ERROR_AUDIO -> "Audio recording error occurred."
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
+            SpeechRecognizer.ERROR_NETWORK,
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during voice recognition."
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer was busy; retrying."
+            SpeechRecognizer.ERROR_SERVER -> "Speech recognition server error."
+            else -> "Voice recognition interrupted (code $error); retrying."
         }
     }
 }
