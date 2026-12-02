@@ -324,6 +324,112 @@ class VoiceAssistantEngine(
         }
     }
 
+    private fun ensureSpeechRecognizer() {
+        if (speechRecognizer != null) return
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                mainHandler.post {
+                    if (isCallActive && !isMuted) {
+                        onPhaseChanged(
+                            LivePhase.LISTENING,
+                            if (settings.language == VoiceLanguage.BENGALI) "Listening (বাংলা)..." else "Listening (English)..."
+                        )
+                    }
+                }
+            }
+
+            override fun onBeginningOfSpeech() {
+                mainHandler.post {
+                    if (isCallActive && !isMuted) {
+                        onRmsChanged(0.5f)
+                    }
+                }
+            }
+
+            override fun onRmsChanged(rmsdB: Float) {
+                mainHandler.post {
+                    if (isCallActive && !isMuted && isListeningActive) {
+                        val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.08f, 1.0f)
+                        onRmsChanged(normalized)
+                    }
+                }
+            }
+
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+            override fun onEndOfSpeech() {
+                mainHandler.post {
+                    isListeningActive = false
+                    onRmsChanged(0.15f)
+                    if (isCallActive && !isMuted) {
+                        onPhaseChanged(LivePhase.THINKING, "Processing speech...")
+                    }
+                }
+            }
+
+            override fun onError(error: Int) {
+                mainHandler.post {
+                    isListeningActive = false
+                    clearPartialEntry()
+                    onRmsChanged(0f)
+                    if (!isCallActive || isMuted) return@post
+
+                    when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                            scheduleRestartListening(250L)
+                        }
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                            scheduleRestartListening(600L)
+                        }
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                            onPhaseChanged(LivePhase.ERROR, "Microphone permission required")
+                        }
+                        else -> {
+                            onPhaseChanged(
+                                LivePhase.LISTENING,
+                                if (settings.language == VoiceLanguage.BENGALI) "Listening (বাংলা)..." else "Listening (English)..."
+                            )
+                            scheduleRestartListening(500L)
+                        }
+                    }
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                mainHandler.post {
+                    isListeningActive = false
+                    clearPartialEntry()
+                    onRmsChanged(0f)
+                    if (!isCallActive || isMuted) return@post
+
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val spokenText = matches?.firstOrNull()?.trim().orEmpty()
+                    if (spokenText.isNotEmpty()) {
+                        handleUserUtterance(spokenText)
+                    } else {
+                        scheduleRestartListening(250L)
+                    }
+                }
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                mainHandler.post {
+                    if (!isCallActive || isMuted) return@post
+                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val partialText = matches?.firstOrNull()?.trim().orEmpty()
+                    if (partialText.isNotEmpty()) {
+                        upsertPartialEntry(partialText, settings.language)
+                    }
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        })
+        speechRecognizer = recognizer
+    }
+
     private fun startListeningInternal() {
         if (!isCallActive || isMuted) return
         if (isListeningActive) return
@@ -353,13 +459,14 @@ class VoiceAssistantEngine(
             recognizer.startListening(intent)
         } catch (_: Exception) {
             isListeningActive = false
-            scheduleRestartListening(700L)
+            scheduleRestartListening(500L)
         }
     }
 
     private fun stopListeningInternal() {
         isListeningActive = false
         try {
+            speechRecognizer?.stopListening()
             speechRecognizer?.cancel()
         } catch (_: Exception) {
         }
@@ -375,159 +482,52 @@ class VoiceAssistantEngine(
         }, delayMs)
     }
 
-    private fun handleFinalUtterance(spokenText: String) {
-        clearPartialEntry()
-        val trimmed = spokenText.trim()
-        if (trimmed.isEmpty()) {
-            if (isCallActive && !isMuted) {
-                startListeningInternal()
-            }
-            return
-        }
-
-        val activeLang = settings.language
+    private fun handleUserUtterance(userText: String) {
         appendEntry(
             speaker = SpeakerRole.USER,
-            text = trimmed,
-            language = activeLang,
-            isPartial = false
+            text = userText,
+            language = settings.language
         )
+        onPhaseChanged(LivePhase.THINKING, "Thinking...")
 
-        onPhaseChanged(
-            LivePhase.THINKING,
-            if (activeLang == VoiceLanguage.BENGALI) "Thinking..." else "Thinking..."
-        )
-        onRmsChanged(0.25f)
-
-        val reply = generateAssistantReply(trimmed, activeLang)
-        appendEntry(
-            speaker = SpeakerRole.ASSISTANT,
-            text = reply,
-            language = activeLang,
-            isPartial = false
-        )
-
-        if (isCallActive && !isMuted) {
-            speakText(reply, thenListen = true)
-        }
+        val replyText = buildReply(userText, settings.language)
+        mainHandler.postDelayed({
+            if (!isCallActive || isMuted) return@postDelayed
+            appendEntry(
+                speaker = SpeakerRole.ASSISTANT,
+                text = replyText,
+                language = settings.language
+            )
+            speakText(replyText, thenListen = true)
+        }, 220L)
     }
 
-    private fun generateAssistantReply(userText: String, language: VoiceLanguage): String {
-        val lower = userText.lowercase(Locale.ROOT)
-        return when (language) {
-            VoiceLanguage.BENGALI -> {
-                when {
-                    lower.contains("সময়") || lower.contains("টাইম") || lower.contains("time") -> {
-                        val now = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
-                        "এখন সময় $now।"
-                    }
-                    lower.contains("নাম") || lower.contains("কে তুমি") -> {
-                        "আমার নাম লাভা। আমি আপনার লাইভ ভয়েস অ্যাসিস্ট্যান্ট।"
-                    }
-                    lower.contains("কেমন আছ") -> {
-                        "আমি একদম প্রস্তুত আছি। বলুন, আপনাকে কীভাবে সাহায্য করতে পারি?"
-                    }
-                    else -> {
-                        "আপনি বলেছেন: \"$userText\"। আমি শুনেছি, আর কী জানতে চান?"
-                    }
+    private fun buildReply(userText: String, language: VoiceLanguage): String {
+        val lower = userText.lowercase(Locale.getDefault())
+        return if (language == VoiceLanguage.BENGALI) {
+            when {
+                lower.contains("সময়") || lower.contains("time") -> {
+                    "এখন সময় ${timeFormat.format(Date())}।"
+                }
+                lower.contains("নাম") || lower.contains("কে") -> {
+                    "আমি লাভা, আপনার লাইভ ভয়েস অ্যাসিস্ট্যান্ট।"
+                }
+                else -> {
+                    "আপনি বলেছেন: \"$userText\"। আমি শুনেছি এবং প্রস্তুত আছি।"
                 }
             }
-            VoiceLanguage.ENGLISH -> {
-                when {
-                    lower.contains("time") -> {
-                        val now = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
-                        "The current time is $now."
-                    }
-                    lower.contains("who are you") || lower.contains("your name") -> {
-                        "I am Lava, your live voice assistant running on device."
-                    }
-                    lower.contains("how are you") -> {
-                        "I am ready and listening. What would you like to talk about?"
-                    }
-                    else -> {
-                        "I heard you say: \"$userText\". What else would you like to explore?"
-                    }
+        } else {
+            when {
+                lower.contains("time") -> {
+                    "The current time is ${timeFormat.format(Date())}."
+                }
+                lower.contains("who are you") || lower.contains("your name") -> {
+                    "I am Lava, your live voice assistant running on Android."
+                }
+                else -> {
+                    "I heard you say: \"$userText\". How can I help next?"
                 }
             }
-        }
-    }
-
-    private fun ensureSpeechRecognizer() {
-        if (speechRecognizer != null) return
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    onPhaseChanged(
-                        LivePhase.LISTENING,
-                        if (settings.language == VoiceLanguage.BENGALI) "Listening (বাংলা)..." else "Listening (English)..."
-                    )
-                }
-
-                override fun onBeginningOfSpeech() {
-                    onRmsChanged(0.45f)
-                }
-
-                override fun onRmsChanged(rmsdB: Float) {
-                    val normalized = ((rmsdB + 2f) / 10f).coerceIn(0.05f, 1.0f)
-                    this@VoiceAssistantEngine.onRmsChanged(normalized)
-                }
-
-                override fun onBufferReceived(buffer: ByteArray?) = Unit
-
-                override fun onEndOfSpeech() {
-                    isListeningActive = false
-                    this@VoiceAssistantEngine.onRmsChanged(0.15f)
-                    if (isCallActive && !isMuted) {
-                        onPhaseChanged(
-                            LivePhase.THINKING,
-                            if (settings.language == VoiceLanguage.BENGALI) "Processing speech..." else "Processing speech..."
-                        )
-                    }
-                }
-
-                override fun onError(error: Int) {
-                    isListeningActive = false
-                    this@VoiceAssistantEngine.onRmsChanged(0f)
-                    clearPartialEntry()
-
-                    if (!isCallActive || isMuted) return
-
-                    when (error) {
-                        SpeechRecognizer.ERROR_NO_MATCH,
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                            scheduleRestartListening(350L)
-                        }
-                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
-                            scheduleRestartListening(800L)
-                        }
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                            onPhaseChanged(LivePhase.ERROR, "Microphone permission required")
-                        }
-                        else -> {
-                            scheduleRestartListening(700L)
-                        }
-                    }
-                }
-
-                override fun onResults(results: Bundle?) {
-                    isListeningActive = false
-                    this@VoiceAssistantEngine.onRmsChanged(0f)
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val bestMatch = matches?.firstOrNull().orEmpty()
-                    handleFinalUtterance(bestMatch)
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    if (!isCallActive || isMuted) return
-                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val partial = matches?.firstOrNull().orEmpty()
-                    if (partial.isNotBlank()) {
-                        upsertPartialEntry(partial, settings.language)
-                    }
-                }
-
-                override fun onEvent(eventType: Int, params: Bundle?) = Unit
-            })
         }
     }
 }
