@@ -342,15 +342,18 @@ class VoiceAssistantEngine(
             override fun onBeginningOfSpeech() {
                 mainHandler.post {
                     if (isCallActive && !isMuted) {
-                        onRmsChanged(0.5f)
+                        onPhaseChanged(
+                            LivePhase.LISTENING,
+                            if (settings.language == VoiceLanguage.BENGALI) "Hearing you (বাংলা)..." else "Hearing you..."
+                        )
                     }
                 }
             }
 
             override fun onRmsChanged(rmsdB: Float) {
                 mainHandler.post {
-                    if (isCallActive && !isMuted && isListeningActive) {
-                        val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.08f, 1.0f)
+                    if (isCallActive && !isMuted) {
+                        val normalized = ((rmsdB + 2f) / 10f).coerceIn(0f, 1f)
                         onRmsChanged(normalized)
                     }
                 }
@@ -363,7 +366,7 @@ class VoiceAssistantEngine(
                     isListeningActive = false
                     onRmsChanged(0.15f)
                     if (isCallActive && !isMuted) {
-                        onPhaseChanged(LivePhase.THINKING, "Processing speech...")
+                        onPhaseChanged(LivePhase.THINKING, "Processing...")
                     }
                 }
             }
@@ -381,17 +384,13 @@ class VoiceAssistantEngine(
                             scheduleRestartListening(250L)
                         }
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
-                            scheduleRestartListening(600L)
+                            scheduleRestartListening(500L)
                         }
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                             onPhaseChanged(LivePhase.ERROR, "Microphone permission required")
                         }
                         else -> {
-                            onPhaseChanged(
-                                LivePhase.LISTENING,
-                                if (settings.language == VoiceLanguage.BENGALI) "Listening (বাংলা)..." else "Listening (English)..."
-                            )
-                            scheduleRestartListening(500L)
+                            scheduleRestartListening(600L)
                         }
                     }
                 }
@@ -406,11 +405,27 @@ class VoiceAssistantEngine(
 
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val spokenText = matches?.firstOrNull()?.trim().orEmpty()
-                    if (spokenText.isNotEmpty()) {
-                        handleUserUtterance(spokenText)
-                    } else {
+                    if (spokenText.isEmpty()) {
                         scheduleRestartListening(250L)
+                        return@post
                     }
+
+                    appendEntry(
+                        speaker = SpeakerRole.USER,
+                        text = spokenText,
+                        language = settings.language,
+                        isPartial = false
+                    )
+
+                    onPhaseChanged(LivePhase.THINKING, "Thinking...")
+                    val reply = generateAssistantReply(spokenText, settings.language)
+                    appendEntry(
+                        speaker = SpeakerRole.ASSISTANT,
+                        text = reply,
+                        language = settings.language,
+                        isPartial = false
+                    )
+                    speakText(reply, thenListen = true)
                 }
             }
 
@@ -431,21 +446,20 @@ class VoiceAssistantEngine(
     }
 
     private fun startListeningInternal() {
-        if (!isCallActive || isMuted) return
-        if (isListeningActive) return
-
-        mainHandler.removeCallbacksAndMessages(null)
-        ensureSpeechRecognizer()
-
-        val recognizer = speechRecognizer ?: run {
-            onPhaseChanged(LivePhase.ERROR, "Unable to initialize speech recognizer")
+        if (!isCallActive || isMuted || isListeningActive) return
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            onPhaseChanged(LivePhase.ERROR, "Speech recognition unavailable")
             return
         }
+
+        ensureSpeechRecognizer()
+        val recognizer = speechRecognizer ?: return
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, settings.language.bcp47Tag)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, settings.language.bcp47Tag)
+            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
         }
@@ -465,6 +479,7 @@ class VoiceAssistantEngine(
 
     private fun stopListeningInternal() {
         isListeningActive = false
+        mainHandler.removeCallbacksAndMessages(null)
         try {
             speechRecognizer?.stopListening()
             speechRecognizer?.cancel()
@@ -476,44 +491,27 @@ class VoiceAssistantEngine(
         if (!isCallActive || isMuted) return
         mainHandler.removeCallbacksAndMessages(null)
         mainHandler.postDelayed({
-            if (isCallActive && !isMuted && !isListeningActive) {
+            if (isCallActive && !isMuted) {
                 startListeningInternal()
             }
         }, delayMs)
     }
 
-    private fun handleUserUtterance(userText: String) {
-        appendEntry(
-            speaker = SpeakerRole.USER,
-            text = userText,
-            language = settings.language
-        )
-        onPhaseChanged(LivePhase.THINKING, "Thinking...")
-
-        val replyText = buildReply(userText, settings.language)
-        mainHandler.postDelayed({
-            if (!isCallActive || isMuted) return@postDelayed
-            appendEntry(
-                speaker = SpeakerRole.ASSISTANT,
-                text = replyText,
-                language = settings.language
-            )
-            speakText(replyText, thenListen = true)
-        }, 220L)
-    }
-
-    private fun buildReply(userText: String, language: VoiceLanguage): String {
+    private fun generateAssistantReply(userText: String, language: VoiceLanguage): String {
         val lower = userText.lowercase(Locale.getDefault())
         return if (language == VoiceLanguage.BENGALI) {
             when {
                 lower.contains("সময়") || lower.contains("time") -> {
                     "এখন সময় ${timeFormat.format(Date())}।"
                 }
-                lower.contains("নাম") || lower.contains("কে") -> {
+                lower.contains("নাম") || lower.contains("কে তুমি") || lower.contains("who are you") -> {
                     "আমি লাভা, আপনার লাইভ ভয়েস অ্যাসিস্ট্যান্ট।"
                 }
+                lower.contains("হ্যালো") || lower.contains("নমস্কার") || lower.contains("hi") || lower.contains("hello") -> {
+                    "নমস্কার! আমি শুনছি, বলুন কীভাবে সাহায্য করতে পারি?"
+                }
                 else -> {
-                    "আপনি বলেছেন: \"$userText\"। আমি শুনেছি এবং প্রস্তুত আছি।"
+                    "আপনি বলেছেন: \"$userText\"। আমি ঠিক বুঝতে পেরেছি, আর কী জানতে চান?"
                 }
             }
         } else {
@@ -522,10 +520,13 @@ class VoiceAssistantEngine(
                     "The current time is ${timeFormat.format(Date())}."
                 }
                 lower.contains("who are you") || lower.contains("your name") -> {
-                    "I am Lava, your live voice assistant running on Android."
+                    "I am Lava, your live voice assistant."
+                }
+                lower.contains("hello") || lower.contains("hi") || lower.contains("hey") -> {
+                    "Hey there! I am listening—what would you like to talk about?"
                 }
                 else -> {
-                    "I heard you say: \"$userText\". How can I help next?"
+                    "I heard you say: \"$userText\". What else would you like to explore?"
                 }
             }
         }

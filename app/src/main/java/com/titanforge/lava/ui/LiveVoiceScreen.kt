@@ -95,6 +95,7 @@ import com.titanforge.lava.theme.StatusMuted
 import com.titanforge.lava.theme.TextPrimary
 import com.titanforge.lava.theme.TextSecondary
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun LiveVoiceScreen(modifier: Modifier = Modifier) {
@@ -102,12 +103,12 @@ fun LiveVoiceScreen(modifier: Modifier = Modifier) {
     val preferences = remember { VoicePreferences(context) }
 
     var settings by remember { mutableStateOf(preferences.loadSettings()) }
-    var transcripts by remember { mutableStateOf<List<TranscriptEntry>>(emptyList()) }
+    var isCallActive by remember { mutableStateOf(false) }
+    var isMuted by remember { mutableStateOf(false) }
     var phase by remember { mutableStateOf(LivePhase.IDLE) }
     var statusText by remember { mutableStateOf("Ready for live voice") }
     var rmsLevel by remember { mutableFloatStateOf(0f) }
-    var isCallActive by remember { mutableStateOf(false) }
-    var isMuted by remember { mutableStateOf(false) }
+    var transcripts by remember { mutableStateOf<List<TranscriptEntry>>(emptyList()) }
     var showSettingsDialog by remember { mutableStateOf(false) }
 
     val engine = remember {
@@ -115,9 +116,9 @@ fun LiveVoiceScreen(modifier: Modifier = Modifier) {
             context = context,
             initialSettings = settings,
             onTranscriptUpdated = { updated -> transcripts = updated },
-            onPhaseChanged = { newPhase, message ->
-                phase = newPhase
-                statusText = message
+            onPhaseChanged = { nextPhase, nextStatus ->
+                phase = nextPhase
+                statusText = nextStatus
             },
             onRmsChanged = { level -> rmsLevel = level }
         )
@@ -125,7 +126,6 @@ fun LiveVoiceScreen(modifier: Modifier = Modifier) {
 
     LaunchedEffect(settings) {
         engine.updateSettings(settings)
-        preferences.saveSettings(settings)
     }
 
     DisposableEffect(engine) {
@@ -142,8 +142,24 @@ fun LiveVoiceScreen(modifier: Modifier = Modifier) {
             isMuted = false
             engine.startLiveCall()
         } else {
+            isCallActive = false
             phase = LivePhase.ERROR
-            statusText = "Microphone permission is required for live voice"
+            statusText = "Microphone permission denied"
+        }
+    }
+
+    fun startCallWithPermissionCheck() {
+        val hasPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (hasPermission) {
+            isCallActive = true
+            isMuted = false
+            engine.startLiveCall()
+        } else {
+            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
@@ -153,17 +169,7 @@ fun LiveVoiceScreen(modifier: Modifier = Modifier) {
             isMuted = false
             engine.stopLiveCall()
         } else {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            if (granted) {
-                isCallActive = true
-                isMuted = false
-                engine.startLiveCall()
-            } else {
-                permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            }
+            startCallWithPermissionCheck()
         }
     }
 
@@ -175,88 +181,53 @@ fun LiveVoiceScreen(modifier: Modifier = Modifier) {
     }
 
     val listState = rememberLazyListState()
-    LaunchedEffect(transcripts.size) {
+    LaunchedEffect(transcripts.size, transcripts.lastOrNull()?.text) {
         if (transcripts.isNotEmpty()) {
             listState.animateScrollToItem(transcripts.lastIndex)
         }
     }
 
-    Box(
+    Column(
         modifier = modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(ObsidianBg, ObsidianSurface, ObsidianBg)
-                )
-            )
+            .background(ObsidianBg)
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        Column(
+        TopBarSection(
+            selectedLanguage = settings.language,
+            onSelectLanguage = { lang ->
+                val updated = settings.copy(language = lang)
+                settings = updated
+                preferences.saveSettings(updated)
+            },
+            onOpenSettings = { showSettingsDialog = true }
+        )
+
+        OrbSection(
+            phase = phase,
+            statusText = statusText,
+            rmsLevel = rmsLevel,
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            TopBar(
-                language = settings.language,
-                isCallActive = isCallActive,
-                onLanguageSelected = { selected ->
-                    settings = settings.copy(language = selected)
-                },
-                onOpenSettings = { showSettingsDialog = true }
-            )
+                .fillMaxWidth()
+                .padding(vertical = 8.dp)
+        )
 
-            Spacer(modifier = Modifier.height(12.dp))
+        TranscriptSection(
+            entries = transcripts,
+            listState = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+        )
 
-            GlowingVoiceOrb(
-                phase = phase,
-                rmsLevel = rmsLevel,
-                isCallActive = isCallActive,
-                isMuted = isMuted
-            )
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.titleMedium,
-                color = when (phase) {
-                    LivePhase.LISTENING -> StatusActive
-                    LivePhase.SPEAKING -> MagmaAmber
-                    LivePhase.THINKING -> MagmaCyan
-                    LivePhase.MUTED, LivePhase.ERROR -> StatusMuted
-                    LivePhase.IDLE -> TextSecondary
-                },
-                textAlign = TextAlign.Center
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(transcripts, key = { it.id }) { item ->
-                    TranscriptCard(entry = item)
-                }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            BottomControlsBar(
-                isCallActive = isCallActive,
-                isMuted = isMuted,
-                onToggleCall = ::toggleLiveCall,
-                onToggleMute = ::toggleMute
-            )
-
-            Spacer(modifier = Modifier.height(14.dp))
-        }
+        BottomControlsSection(
+            isCallActive = isCallActive,
+            isMuted = isMuted,
+            onToggleCall = ::toggleLiveCall,
+            onToggleMute = ::toggleMute
+        )
     }
 
     if (showSettingsDialog) {
@@ -273,59 +244,59 @@ fun LiveVoiceScreen(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun TopBar(
-    language: VoiceLanguage,
-    isCallActive: Boolean,
-    onLanguageSelected: (VoiceLanguage) -> Unit,
+private fun TopBarSection(
+    selectedLanguage: VoiceLanguage,
+    onSelectLanguage: (VoiceLanguage) -> Unit,
     onOpenSettings: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                modifier = Modifier
-                    .size(10.dp)
-                    .clip(CircleShape)
-                    .background(if (isCallActive) StatusActive else MagmaCore)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
+        Column {
             Text(
                 text = "LAVA LIVE",
                 style = MaterialTheme.typography.headlineMedium,
                 color = TextPrimary
             )
+            Text(
+                text = "Obsidian Voice Studio",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
         }
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             VoiceLanguage.entries.forEach { lang ->
-                val selected = language == lang
+                val selected = selectedLanguage == lang
                 FilterChip(
                     selected = selected,
-                    onClick = { onLanguageSelected(lang) },
+                    onClick = { onSelectLanguage(lang) },
                     label = {
                         Text(
                             text = lang.shortLabel,
-                            style = MaterialTheme.typography.labelMedium
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                         )
                     },
                     colors = FilterChipDefaults.filterChipColors(
+                        containerColor = ObsidianSurface,
+                        labelColor = TextSecondary,
                         selectedContainerColor = MagmaCore.copy(alpha = 0.22f),
-                        selectedLabelColor = TextPrimary,
-                        containerColor = ObsidianCardUser,
-                        labelColor = TextSecondary
+                        selectedLabelColor = TextPrimary
                     ),
                     border = FilterChipDefaults.filterChipBorder(
                         enabled = true,
                         selected = selected,
                         borderColor = ObsidianBorder,
                         selectedBorderColor = MagmaCore
-                    ),
-                    modifier = Modifier.padding(end = 6.dp)
+                    )
                 )
             }
 
@@ -341,170 +312,293 @@ private fun TopBar(
 }
 
 @Composable
-private fun GlowingVoiceOrb(
+private fun OrbSection(
     phase: LivePhase,
+    statusText: String,
     rmsLevel: Float,
-    isCallActive: Boolean,
-    isMuted: Boolean
+    modifier: Modifier = Modifier
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "lava_orb")
-    val pulseA by infiniteTransition.animateFloat(
-        initialValue = 0.88f,
-        targetValue = 1.18f,
+    val infiniteTransition = rememberInfiniteTransition(label = "lava_orb_transition")
+
+    val breathScale by infiniteTransition.animateFloat(
+        initialValue = 0.95f,
+        targetValue = 1.06f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 1800, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "pulse_a"
+        label = "orb_breath"
     )
-    val pulseB by infiniteTransition.animateFloat(
-        initialValue = 1.05f,
-        targetValue = 1.32f,
+
+    val ring1Progress by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2100, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
+            animation = tween(durationMillis = 2200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
         ),
-        label = "pulse_b"
+        label = "ring_1"
     )
 
-    val dynamicScale by animateFloatAsState(
-        targetValue = when {
-            !isCallActive || isMuted -> 0.95f
-            phase == LivePhase.SPEAKING -> 1.04f + (rmsLevel * 0.16f)
-            phase == LivePhase.LISTENING -> 0.98f + (rmsLevel * 0.22f)
-            phase == LivePhase.THINKING -> 1.02f
-            else -> 1.0f
-        },
-        animationSpec = tween(durationMillis = 140),
-        label = "orb_scale"
+    val ring2Progress by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2200, delayMillis = 730, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring_2"
     )
 
-    val ringColor = when {
-        isMuted -> StatusMuted
-        phase == LivePhase.SPEAKING -> MagmaAmber
-        phase == LivePhase.THINKING -> MagmaViolet
-        phase == LivePhase.LISTENING -> MagmaCyan
-        else -> MagmaCore
+    val ring3Progress by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2200, delayMillis = 1460, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring_3"
+    )
+
+    val animatedRms by animateFloatAsState(
+        targetValue = rmsLevel.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 120),
+        label = "rms_level"
+    )
+
+    val showRings = phase == LivePhase.LISTENING || phase == LivePhase.SPEAKING || phase == LivePhase.THINKING
+    val ringBoost = if (showRings) (1f + animatedRms * 0.25f) else 0.85f
+
+    val accentPrimary = when (phase) {
+        LivePhase.LISTENING -> MagmaCore
+        LivePhase.SPEAKING -> MagmaCyan
+        LivePhase.THINKING -> MagmaViolet
+        LivePhase.MUTED -> StatusMuted
+        LivePhase.ERROR -> StatusMuted
+        LivePhase.IDLE -> MagmaAmber
     }
 
-    Box(
-        modifier = Modifier.size(164.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val baseRadius = size.minDimension * 0.27f * dynamicScale
+    val accentSecondary = when (phase) {
+        LivePhase.LISTENING -> MagmaAmber
+        LivePhase.SPEAKING -> MagmaViolet
+        LivePhase.THINKING -> MagmaCyan
+        LivePhase.MUTED -> ObsidianBorder
+        LivePhase.ERROR -> MagmaCore
+        LivePhase.IDLE -> MagmaCore
+    }
 
-            if (isCallActive && !isMuted) {
+    val statusDotColor = when (phase) {
+        LivePhase.LISTENING, LivePhase.SPEAKING -> StatusActive
+        LivePhase.THINKING -> MagmaViolet
+        LivePhase.MUTED, LivePhase.ERROR -> StatusMuted
+        LivePhase.IDLE -> TextSecondary
+    }
+
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier.size(180.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val baseRadius = size.minDimension * 0.25f * breathScale * (1f + animatedRms * 0.18f)
+
+                if (showRings) {
+                    val rings = listOf(ring1Progress, ring2Progress, ring3Progress)
+                    rings.forEach { progress ->
+                        val maxRadius = size.minDimension * 0.48f * ringBoost
+                        val radius = baseRadius + (maxRadius - baseRadius) * progress
+                        val alpha = ((1f - progress) * 0.45f).coerceIn(0f, 1f)
+                        drawCircle(
+                            color = accentPrimary.copy(alpha = alpha),
+                            radius = radius,
+                            center = center,
+                            style = Stroke(width = 3.dp.toPx())
+                        )
+                    }
+                }
+
                 drawCircle(
-                    color = ringColor.copy(alpha = 0.16f),
-                    radius = baseRadius * pulseB,
-                    center = center,
-                    style = Stroke(width = 3.dp.toPx())
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            accentPrimary.copy(alpha = 0.34f),
+                            accentSecondary.copy(alpha = 0.12f),
+                            Color.Transparent
+                        ),
+                        center = center,
+                        radius = baseRadius * 1.65f
+                    ),
+                    radius = baseRadius * 1.65f,
+                    center = center
                 )
+
                 drawCircle(
-                    color = ringColor.copy(alpha = 0.28f),
-                    radius = baseRadius * pulseA,
-                    center = center,
-                    style = Stroke(width = 4.dp.toPx())
+                    brush = Brush.linearGradient(
+                        colors = listOf(accentPrimary, accentSecondary),
+                        start = Offset(center.x - baseRadius, center.y - baseRadius),
+                        end = Offset(center.x + baseRadius, center.y + baseRadius)
+                    ),
+                    radius = baseRadius,
+                    center = center
                 )
             }
+        }
 
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        MagmaAmber,
-                        MagmaCore,
-                        MagmaViolet.copy(alpha = 0.85f)
-                    ),
-                    center = center,
-                    radius = baseRadius * 1.15f
-                ),
-                radius = baseRadius,
-                center = center
-            )
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = ObsidianSurface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, ObsidianBorder)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor)
+                )
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextPrimary,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TranscriptSection(
+    entries: List<TranscriptEntry>,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(20.dp),
+        color = ObsidianSurface,
+        border = androidx.compose.foundation.BorderStroke(1.dp, ObsidianBorder)
+    ) {
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            items(
+                items = entries,
+                key = { it.id }
+            ) { entry ->
+                TranscriptCard(entry = entry)
+            }
         }
     }
 }
 
 @Composable
 private fun TranscriptCard(entry: TranscriptEntry) {
-    val (containerColor, badgeLabel, alignment) = when (entry.speaker) {
-        SpeakerRole.USER -> Triple(ObsidianCardUser, "YOU · ${entry.language.shortLabel}", Alignment.End)
-        SpeakerRole.ASSISTANT -> Triple(ObsidianCardAssistant, "LAVA · ${entry.language.shortLabel}", Alignment.Start)
-        SpeakerRole.SYSTEM -> Triple(ObsidianSurface, "SYSTEM", Alignment.CenterHorizontally)
+    val (containerColor, badgeLabel, badgeColor) = when (entry.speaker) {
+        SpeakerRole.USER -> Triple(ObsidianCardUser, "YOU", MagmaAmber)
+        SpeakerRole.ASSISTANT -> Triple(ObsidianCardAssistant, "LAVA", MagmaCyan)
+        SpeakerRole.SYSTEM -> Triple(ObsidianSurface, "INFO", TextSecondary)
     }
 
-    Box(
-        modifier = Modifier.fillMaxWidth(),
-        contentAlignment = when (alignment) {
-            Alignment.End -> Alignment.CenterEnd
-            Alignment.CenterHorizontally -> Alignment.Center
-            else -> Alignment.CenterStart
-        }
+    val borderColor = if (entry.isPartial) {
+        MagmaCore.copy(alpha = 0.75f)
+    } else {
+        ObsidianBorder
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(containerColor)
+            .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+            .padding(12.dp)
     ) {
-        Surface(
-            color = containerColor,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier
-                .fillMaxWidth(if (entry.speaker == SpeakerRole.SYSTEM) 0.96f else 0.88f)
-                .border(
-                    width = 1.dp,
-                    color = if (entry.isPartial) MagmaCyan.copy(alpha = 0.65f) else ObsidianBorder,
-                    shape = RoundedCornerShape(16.dp)
-                )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = badgeLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = badgeColor,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = entry.language.shortLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+                if (entry.isPartial) {
                     Text(
-                        text = if (entry.isPartial) "$badgeLabel (LIVE)" else badgeLabel,
+                        text = "LIVE",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (entry.isPartial) MagmaCyan else TextSecondary
-                    )
-                    Text(
-                        text = entry.timestampLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextSecondary
+                        color = MagmaCore
                     )
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = entry.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TextPrimary
-                )
             }
+
+            Text(
+                text = entry.timestampLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
         }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        Text(
+            text = entry.text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = TextPrimary
+        )
     }
 }
 
 @Composable
-private fun BottomControlsBar(
+private fun BottomControlsSection(
     isCallActive: Boolean,
     isMuted: Boolean,
     onToggleCall: () -> Unit,
     onToggleMute: () -> Unit
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         OutlinedButton(
             onClick = onToggleMute,
             enabled = isCallActive,
-            shape = RoundedCornerShape(28.dp),
+            modifier = Modifier.height(54.dp),
+            shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.outlinedButtonColors(
-                containerColor = if (isMuted) StatusMuted.copy(alpha = 0.16f) else ObsidianCardUser,
+                containerColor = if (isMuted) StatusMuted.copy(alpha = 0.16f) else ObsidianSurface,
                 contentColor = if (isMuted) StatusMuted else TextPrimary,
-                disabledContainerColor = ObsidianSurface,
-                disabledContentColor = TextSecondary
+                disabledContainerColor = ObsidianSurface.copy(alpha = 0.5f),
+                disabledContentColor = TextSecondary.copy(alpha = 0.5f)
             ),
-            modifier = Modifier.height(52.dp)
+            border = androidx.compose.foundation.BorderStroke(
+                1.dp,
+                if (isMuted) StatusMuted else ObsidianBorder
+            )
         ) {
             Icon(
                 imageVector = if (isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
@@ -512,21 +606,22 @@ private fun BottomControlsBar(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = if (isMuted) "Unmute" else "Mute",
-                style = MaterialTheme.typography.labelMedium
+                text = if (isMuted) "Muted" else "Mute",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold
             )
         }
 
         Button(
             onClick = onToggleCall,
-            shape = RoundedCornerShape(28.dp),
+            modifier = Modifier
+                .weight(1f)
+                .height(54.dp),
+            shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = if (isCallActive) StatusMuted else MagmaCore,
                 contentColor = Color.White
-            ),
-            modifier = Modifier
-                .weight(1f)
-                .height(52.dp)
+            )
         ) {
             Icon(
                 imageVector = if (isCallActive) Icons.Rounded.CallEnd else Icons.Rounded.Phone,
@@ -535,8 +630,7 @@ private fun BottomControlsBar(
             Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = if (isCallActive) "Stop Live" else "Start Live",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
+                style = MaterialTheme.typography.titleMedium
             )
         }
     }
@@ -548,9 +642,9 @@ private fun VoiceSettingsDialog(
     onDismiss: () -> Unit,
     onSave: (VoiceSettings) -> Unit
 ) {
-    var pitch by remember { mutableFloatStateOf(currentSettings.pitch) }
-    var speechRate by remember { mutableFloatStateOf(currentSettings.speechRate) }
-    var language by remember { mutableStateOf(currentSettings.language) }
+    var draftPitch by remember(currentSettings) { mutableFloatStateOf(currentSettings.pitch) }
+    var draftRate by remember(currentSettings) { mutableFloatStateOf(currentSettings.speechRate) }
+    var draftLanguage by remember(currentSettings) { mutableStateOf(currentSettings.language) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -560,7 +654,7 @@ private fun VoiceSettingsDialog(
         title = {
             Text(
                 text = "Voice Settings",
-                style = MaterialTheme.typography.titleMedium
+                style = MaterialTheme.typography.headlineMedium
             )
         },
         text = {
@@ -573,28 +667,40 @@ private fun VoiceSettingsDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     VoiceLanguage.entries.forEach { lang ->
                         FilterChip(
-                            selected = language == lang,
-                            onClick = { language = lang },
+                            selected = draftLanguage == lang,
+                            onClick = { draftLanguage = lang },
                             label = { Text(lang.displayName) },
                             colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MagmaCore.copy(alpha = 0.24f),
-                                selectedLabelColor = TextPrimary,
                                 containerColor = ObsidianCardUser,
-                                labelColor = TextSecondary
+                                labelColor = TextSecondary,
+                                selectedContainerColor = MagmaCore.copy(alpha = 0.25f),
+                                selectedLabelColor = TextPrimary
                             )
                         )
                     }
                 }
 
                 Column {
-                    Text(
-                        text = String.format(Locale.US, "Voice Pitch: %.2fx", pitch),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TextPrimary
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Voice Pitch",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextSecondary
+                        )
+                        Text(
+                            text = "${String.format(Locale.US, "%.2f", draftPitch)}x",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MagmaAmber
+                        )
+                    }
                     Slider(
-                        value = pitch,
-                        onValueChange = { pitch = it.coerceIn(0.5f, 2.0f) },
+                        value = draftPitch,
+                        onValueChange = { value ->
+                            draftPitch = ((value * 20f).roundToInt() / 20f).coerceIn(0.5f, 2.0f)
+                        },
                         valueRange = 0.5f..2.0f,
                         colors = SliderDefaults.colors(
                             thumbColor = MagmaCore,
@@ -605,18 +711,30 @@ private fun VoiceSettingsDialog(
                 }
 
                 Column {
-                    Text(
-                        text = String.format(Locale.US, "Speech Speed: %.2fx", speechRate),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TextPrimary
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Speech Speed",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextSecondary
+                        )
+                        Text(
+                            text = "${String.format(Locale.US, "%.2f", draftRate)}x",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MagmaCyan
+                        )
+                    }
                     Slider(
-                        value = speechRate,
-                        onValueChange = { speechRate = it.coerceIn(0.5f, 2.0f) },
+                        value = draftRate,
+                        onValueChange = { value ->
+                            draftRate = ((value * 20f).roundToInt() / 20f).coerceIn(0.5f, 2.0f)
+                        },
                         valueRange = 0.5f..2.0f,
                         colors = SliderDefaults.colors(
-                            thumbColor = MagmaAmber,
-                            activeTrackColor = MagmaAmber,
+                            thumbColor = MagmaCyan,
+                            activeTrackColor = MagmaCyan,
                             inactiveTrackColor = ObsidianBorder
                         )
                     )
@@ -628,9 +746,9 @@ private fun VoiceSettingsDialog(
                 onClick = {
                     onSave(
                         VoiceSettings(
-                            pitch = pitch,
-                            speechRate = speechRate,
-                            language = language
+                            pitch = draftPitch,
+                            speechRate = draftRate,
+                            language = draftLanguage
                         )
                     )
                 },
